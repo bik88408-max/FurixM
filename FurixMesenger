@@ -1,0 +1,557 @@
+from flask import Flask, request, jsonify, render_template_string, send_from_directory, session, redirect, url_for
+from flask_socketio import SocketIO, emit, join_room, leave_room
+import hashlib, sqlite3, uuid, random, smtplib, os, base64, json, re, time, shutil, subprocess, threading, queue, datetime
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
+from datetime import datetime, timedelta
+from werkzeug.utils import secure_filename
+
+app = Flask(__name__)
+app.secret_key = 'supersecretkey' + str(random.randint(1000,9999))
+app.config['UPLOAD_FOLDER'] = '/root/messenger/uploads'
+app.config['MAX_CONTENT_LENGTH'] = 2 * 1024 * 1024 * 1024  # 2GB
+os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
+os.makedirs('/root/messenger/avatars', exist_ok=True)
+os.makedirs('/root/messenger/thumbnails', exist_ok=True)
+os.makedirs('/root/messenger/static', exist_ok=True)
+
+socketio = SocketIO(app, cors_allowed_origins="*", async_mode='threading')
+
+# === НАСТРОЙКИ ===
+EMAIL_ADDRESS = "YOUR_EMAIL@gmail.com"
+EMAIL_PASSWORD = "YOUR_APP_PASSWORD"
+ENABLE_2FA = True
+ENABLE_CRYPTO = True
+ENABLE_VOIP = False
+
+# === БАЗА ДАННЫХ (все таблицы) ===
+def init_db():
+    conn = sqlite3.connect('/root/messenger/data.db', check_same_thread=False)
+    c = conn.cursor()
+    c.executescript('''
+        CREATE TABLE IF NOT EXISTS users (
+            id TEXT PRIMARY KEY, username TEXT UNIQUE, password TEXT, email TEXT,
+            nickname TEXT, avatar TEXT, role TEXT, phone TEXT, bio TEXT,
+            last_seen DATETIME, is_online BOOLEAN, public_key TEXT,
+            settings TEXT, is_bot BOOLEAN, bot_token TEXT
+        );
+        CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT, sender TEXT,
+            text TEXT, file TEXT, file_type TEXT, reply_to INTEGER,
+            is_deleted BOOLEAN DEFAULT 0, is_edited BOOLEAN DEFAULT 0,
+            scheduled_at DATETIME, expires_at DATETIME,
+            read_by TEXT, delivered_to TEXT, is_secret BOOLEAN DEFAULT 0,
+            timestamp DATETIME DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS threads (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, parent_id INTEGER,
+            room TEXT, title TEXT, created_by TEXT, created_at DATETIME
+        );
+        CREATE TABLE IF NOT EXISTS pinned (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT, message_id INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS reactions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, message_id INTEGER,
+            user TEXT, emoji TEXT
+        );
+        CREATE TABLE IF NOT EXISTS polls (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, message_id INTEGER,
+            question TEXT, options TEXT, votes TEXT, is_anonymous BOOLEAN
+        );
+        CREATE TABLE IF NOT EXISTS pending_codes (
+            username TEXT, code TEXT, expires DATETIME
+        );
+        CREATE TABLE IF NOT EXISTS sessions (
+            id TEXT PRIMARY KEY, username TEXT, device TEXT,
+            last_active DATETIME, is_active BOOLEAN
+        );
+        CREATE TABLE IF NOT EXISTS contacts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT, contact TEXT,
+            nickname TEXT, is_blocked BOOLEAN, is_favorite BOOLEAN,
+            notes TEXT, created_at DATETIME
+        );
+        CREATE TABLE IF NOT EXISTS folders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT, name TEXT,
+            order_num INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS folder_rooms (
+            folder_id INTEGER, room TEXT
+        );
+        CREATE TABLE IF NOT EXISTS saved_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT, text TEXT,
+            file TEXT, file_type TEXT, timestamp DATETIME
+        );
+        CREATE TABLE IF NOT EXISTS reminders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, user TEXT, message_id INTEGER,
+            remind_at DATETIME, is_done BOOLEAN
+        );
+    ''')
+    conn.commit()
+    conn.close()
+init_db()
+
+def get_db():
+    return sqlite3.connect('/root/messenger/data.db', check_same_thread=False)
+
+def send_email(to, subject, body):
+    try:
+        msg = MIMEMultipart()
+        msg['From'] = EMAIL_ADDRESS
+        msg['To'] = to
+        msg['Subject'] = subject
+        msg.attach(MIMEText(body, 'plain'))
+        server = smtplib.SMTP('smtp.gmail.com', 587)
+        server.starttls()
+        server.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
+        server.send_message(msg)
+        server.quit()
+        return True
+    except Exception as e:
+        print(f"Email error: {e}")
+        return False
+
+def generate_code():
+    return str(random.randint(100000, 999999))
+
+def hash_password(pw):
+    return hashlib.sha256(pw.encode()).hexdigest()
+
+# === HTML (дизайн с анимациями) ===
+HTML_TEMPLATE = '''
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Furix Messenger</title>
+    <script src="https://cdn.socket.io/4.6.0/socket.io.min.js"></script>
+    <style>
+        :root {
+            --bg: #0a0d14;
+            --bg-card: #121820;
+            --bg-input: #1a1f2a;
+            --border: #2a2f3a;
+            --text: #e0e0e0;
+            --text-secondary: #888;
+            --accent: #00ffcc;
+            --accent-hover: #00dbb5;
+            --msg-other: #1a1f2a;
+            --msg-me: #00ffcc20;
+            --radius: 16px;
+            --font-size: 16px;
+            --transition: 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+        }
+        .light-theme {
+            --bg: #f0f2f5;
+            --bg-card: #ffffff;
+            --bg-input: #e8eaed;
+            --border: #dadce0;
+            --text: #202124;
+            --text-secondary: #5f6368;
+            --msg-other: #e8eaed;
+            --msg-me: #c2e7ff;
+        }
+        * { margin:0; padding:0; box-sizing:border-box; }
+        body { font-family:'Segoe UI',system-ui,sans-serif; background:var(--bg); color:var(--text); height:100vh; overflow:hidden; font-size:var(--font-size); transition:background var(--transition),color var(--transition); }
+        ::-webkit-scrollbar { width:4px; }
+        ::-webkit-scrollbar-thumb { background:var(--border); border-radius:4px; }
+        @keyframes fadeIn { from{opacity:0;transform:scale(0.95)} to{opacity:1;transform:scale(1)} }
+        @keyframes spin { from{transform:rotate(0)} to{transform:rotate(360deg)} }
+        @keyframes slideDown { from{opacity:0;transform:translateY(-20px)} to{opacity:1;transform:translateY(0)} }
+        @keyframes pulse { 0%,100%{transform:scale(1)} 50%{transform:scale(1.05)} }
+        #loginPage { display:flex; justify-content:center; align-items:center; height:100vh; padding:20px; animation:fadeIn 0.5s; }
+        .login-box { background:var(--bg-card); padding:40px 30px; border-radius:var(--radius); border:1px solid var(--border); box-shadow:0 8px 40px rgba(0,0,0,0.5); width:100%; max-width:380px; transition:background var(--transition); }
+        .login-box h1 { color:var(--accent); text-align:center; margin-bottom:24px; font-weight:300; font-size:28px; letter-spacing:-0.5px; }
+        .login-box input { width:100%; padding:14px 16px; margin-bottom:12px; background:var(--bg-input); border:1px solid var(--border); border-radius:10px; color:var(--text); font-size:16px; transition:border var(--transition),box-shadow var(--transition); }
+        .login-box input:focus { border-color:var(--accent); box-shadow:0 0 0 3px rgba(0,255,204,0.15); outline:none; }
+        .login-box button { width:100%; padding:14px; background:var(--accent); color:#0a0d14; border:none; border-radius:10px; font-weight:600; font-size:16px; cursor:pointer; transition:background var(--transition),transform 0.15s; position:relative; }
+        .login-box button:hover { background:var(--accent-hover); }
+        .login-box button:active { transform:scale(0.97); }
+        .login-box button .loader { display:none; width:20px; height:20px; border:2px solid #0a0d14; border-top-color:transparent; border-radius:50%; animation:spin 0.8s linear infinite; margin:0 auto; }
+        .login-box button.loading .loader { display:block; }
+        .login-box button.loading span { display:none; }
+        .switch { text-align:center; margin-top:16px; color:var(--text-secondary); cursor:pointer; font-size:14px; transition:color var(--transition); }
+        .switch span { color:var(--accent); font-weight:500; }
+        .switch:hover span { text-decoration:underline; }
+        .hidden { display:none !important; }
+        .code-input { letter-spacing:8px; font-size:24px !important; text-align:center; font-weight:600; }
+        #status { text-align:center; margin-top:12px; font-size:14px; min-height:20px; }
+        .success { color:var(--accent); }
+        .error { color:#ff6b6b; }
+
+        #chatApp { display:none; height:100vh; flex-direction:column; background:var(--bg); transition:background var(--transition); animation:fadeIn 0.3s; }
+        #chatApp.active { display:flex; }
+        .chat-header { display:flex; align-items:center; justify-content:space-between; padding:12px 20px; background:var(--bg-card); border-bottom:1px solid var(--border); flex-shrink:0; transition:background var(--transition),border var(--transition); }
+        .chat-header .left { display:flex; align-items:center; gap:12px; }
+        .chat-header .avatar-circle { width:40px; height:40px; border-radius:50%; background:var(--accent); display:flex; align-items:center; justify-content:center; font-weight:700; color:#0a0d14; font-size:18px; overflow:hidden; flex-shrink:0; }
+        .chat-header .avatar-circle img { width:100%; height:100%; object-fit:cover; }
+        .chat-header .user-info .name { font-weight:600; font-size:16px; }
+        .chat-header .user-info .role-badge { font-size:11px; color:var(--text-secondary); }
+        .chat-header .actions { display:flex; gap:8px; }
+        .chat-header .actions button { background:none; border:none; color:var(--text-secondary); font-size:22px; cursor:pointer; padding:6px; border-radius:8px; transition:transform 0.6s cubic-bezier(0.34,1.56,0.64,1); width:40px; height:40px; display:flex; align-items:center; justify-content:center; }
+        .chat-header .actions button:hover { background:var(--bg-input); }
+        .chat-header .actions button:active { transform:scale(0.9); }
+        .chat-header .actions .settings-btn.spinning { transform:rotate(360deg); }
+
+        .rooms-bar { display:flex; gap:8px; padding:10px 16px; background:var(--bg-card); border-bottom:1px solid var(--border); overflow-x:auto; flex-shrink:0; transition:background var(--transition),border var(--transition); }
+        .rooms-bar .room-btn { padding:8px 18px; background:var(--bg-input); border:1px solid var(--border); border-radius:20px; color:var(--text-secondary); cursor:pointer; white-space:nowrap; font-size:14px; transition:all var(--transition); display:flex; align-items:center; gap:6px; }
+        .rooms-bar .room-btn:hover { background:var(--border); transform:scale(1.05); }
+        .rooms-bar .room-btn.active { background:var(--accent); color:#0a0d14; border-color:var(--accent); animation:pulse 0.3s; }
+
+        .messages-area { flex:1; overflow-y:auto; padding:16px 20px; display:flex; flex-direction:column; gap:6px; scroll-behavior:smooth; }
+        .msg { max-width:80%; padding:10px 14px; border-radius:14px; word-wrap:break-word; line-height:1.5; animation:slideDown 0.2s ease; transition:background var(--transition),color var(--transition); }
+        .msg .sender { font-size:12px; color:var(--text-secondary); margin-bottom:2px; font-weight:500; }
+        .msg .sender .badge { color:var(--accent); }
+        .msg .reply-badge { font-size:11px; color:var(--text-secondary); background:var(--bg-input); padding:2px 8px; border-radius:4px; margin-bottom:4px; display:inline-block; }
+        .msg.me { align-self:flex-end; background:var(--msg-me); border:1px solid var(--border); }
+        .msg.other { align-self:flex-start; background:var(--msg-other); border:1px solid var(--border); }
+        .msg .time { font-size:10px; color:var(--text-secondary); margin-top:4px; text-align:right; opacity:0.7; }
+        .msg .file-attachment { background:var(--bg-input); border-radius:8px; padding:8px 12px; margin-top:4px; display:flex; align-items:center; gap:8px; }
+        .msg .file-attachment a { color:var(--accent); text-decoration:none; }
+
+        .input-area { display:flex; gap:10px; padding:12px 16px; background:var(--bg-card); border-top:1px solid var(--border); flex-shrink:0; transition:background var(--transition),border var(--transition); }
+        .input-area input { flex:1; padding:12px 16px; background:var(--bg-input); border:1px solid var(--border); border-radius:24px; color:var(--text); font-size:16px; transition:border var(--transition),box-shadow var(--transition); }
+        .input-area input:focus { border-color:var(--accent); box-shadow:0 0 0 3px rgba(0,255,204,0.1); outline:none; }
+        .input-area button { padding:12px 24px; background:var(--accent); color:#0a0d14; border:none; border-radius:24px; font-weight:600; font-size:16px; cursor:pointer; transition:background var(--transition),transform 0.15s; }
+        .input-area button:hover { background:var(--accent-hover); transform:scale(1.05); }
+        .input-area button:active { transform:scale(0.95); }
+        .typing-indicator { padding:4px 20px; font-size:13px; color:var(--text-secondary); font-style:italic; min-height:24px; }
+
+        .settings-overlay { display:none; position:fixed; top:0; left:0; width:100%; height:100%; background:rgba(0,0,0,0.5); backdrop-filter:blur(4px); z-index:1000; justify-content:center; align-items:center; animation:fadeIn 0.3s; }
+        .settings-overlay.open { display:flex; }
+        .settings-panel { background:var(--bg-card); border-radius:var(--radius); border:1px solid var(--border); padding:30px 28px; max-width:360px; width:90%; box-shadow:0 20px 60px rgba(0,0,0,0.5); animation:slideDown 0.3s ease; max-height:90vh; overflow-y:auto; transition:background var(--transition),border var(--transition); }
+        .settings-panel h2 { font-weight:300; font-size:22px; margin-bottom:20px; color:var(--accent); }
+        .settings-group { margin-bottom:18px; }
+        .settings-group label { display:block; font-size:13px; color:var(--text-secondary); margin-bottom:6px; font-weight:500; text-transform:uppercase; letter-spacing:0.5px; }
+        .settings-group .options { display:flex; gap:8px; flex-wrap:wrap; }
+        .settings-group .opt-btn { padding:8px 16px; background:var(--bg-input); border:1px solid var(--border); border-radius:8px; color:var(--text-secondary); cursor:pointer; font-size:14px; transition:all var(--transition); }
+        .settings-group .opt-btn:hover { background:var(--border); transform:scale(1.02); }
+        .settings-group .opt-btn.active { background:var(--accent); color:#0a0d14; border-color:var(--accent); }
+        .settings-close { width:100%; padding:12px; background:var(--border); border:none; border-radius:8px; color:var(--text-secondary); font-weight:600; font-size:14px; cursor:pointer; margin-top:8px; transition:background var(--transition); }
+        .settings-close:hover { background:#3a3f4a; }
+
+        .toast { position:fixed; bottom:20px; left:50%; transform:translateX(-50%); background:var(--bg-card); border:1px solid var(--border); padding:12px 24px; border-radius:12px; color:var(--text); box-shadow:0 4px 20px rgba(0,0,0,0.4); animation:slideDown 0.3s; z-index:2000; max-width:90%; }
+        @media(max-width:480px){ .login-box{ padding:30px 20px; } .msg{ max-width:90%; } .input-area input{ font-size:15px; padding:10px 14px; } .input-area button{ padding:10px 16px; } .chat-header .actions button{ width:36px; height:36px; font-size:18px; } .rooms-bar .room-btn{ font-size:13px; padding:6px 14px; } }
+        @media(max-width:360px){ .settings-panel{ padding:20px 16px; } .settings-group .opt-btn{ font-size:12px; padding:6px 12px; } }
+    </style>
+</head>
+<body>
+<div id="loginPage">
+    <div class="login-box">
+        <h1>✦ Furix</h1>
+        <form id="authForm">
+            <input type="text" id="username" placeholder="Логин" required autocomplete="username">
+            <input type="password" id="password" placeholder="Пароль" required autocomplete="current-password">
+            <input type="email" id="email" placeholder="Email (для кода)" class="hidden">
+            <input type="text" id="promo" placeholder="Промокод (ADMINIQOO)" class="hidden">
+            <input type="text" id="codeInput" placeholder="Код из email" class="hidden code-input" maxlength="6">
+            <button type="submit" id="authBtn"><span>Войти</span><div class="loader"></div></button>
+        </form>
+        <div class="switch" onclick="toggleMode()">Нет аккаунта? <span>Зарегистрироваться</span></div>
+        <div id="status"></div>
+    </div>
+</div>
+<div id="chatApp">
+    <div class="chat-header">
+        <div class="left">
+            <div class="avatar-circle" id="userAvatar"></div>
+            <div class="user-info">
+                <div class="name" id="userName">Загрузка...</div>
+                <div class="role-badge" id="userRole"></div>
+            </div>
+        </div>
+        <div class="actions">
+            <button id="settingsBtn" class="settings-btn" onclick="toggleSettings()" title="Настройки">⚙️</button>
+            <button onclick="logout()" title="Выйти">🚪</button>
+        </div>
+    </div>
+    <div class="rooms-bar" id="roomsBar"></div>
+    <div class="messages-area" id="messagesArea"></div>
+    <div class="typing-indicator" id="typingIndicator"></div>
+    <div class="input-area">
+        <input id="msgInput" placeholder="Сообщение..." onkeydown="if(event.key==='Enter') sendMsg()">
+        <button onclick="sendMsg()">→</button>
+    </div>
+</div>
+<div class="settings-overlay" id="settingsOverlay" onclick="if(event.target===this) toggleSettings()">
+    <div class="settings-panel">
+        <h2>⚙️ Настройки</h2>
+        <div class="settings-group"><label>Размер текста</label><div class="options" id="fontSizeOptions"><button class="opt-btn" data-size="14">Маленький</button><button class="opt-btn active" data-size="16">Средний</button><button class="opt-btn" data-size="20">Большой</button></div></div>
+        <div class="settings-group"><label>Цвет сообщений</label><div class="options" id="colorOptions"><button class="opt-btn active" data-color="blue">Синий</button><button class="opt-btn" data-color="cyan">Голубой</button><button class="opt-btn" data-color="white">Белый</button></div></div>
+        <div class="settings-group"><label>Тема</label><div class="options" id="themeOptions"><button class="opt-btn active" data-theme="dark">Тёмная</button><button class="opt-btn" data-theme="light">Светлая</button></div></div>
+        <button class="settings-close" onclick="toggleSettings()">Закрыть</button>
+    </div>
+</div>
+<script>
+let currentUser='', currentRoom='main', socket=null, isLogin=true;
+const settings={fontSize:16,color:'blue',theme:'dark'};
+const loginPage=document.getElementById('loginPage'), chatApp=document.getElementById('chatApp');
+const authForm=document.getElementById('authForm'), usernameInput=document.getElementById('username'), passwordInput=document.getElementById('password');
+const emailInput=document.getElementById('email'), promoInput=document.getElementById('promo'), codeInput=document.getElementById('codeInput');
+const authBtn=document.getElementById('authBtn'), statusDiv=document.getElementById('status');
+const messagesArea=document.getElementById('messagesArea'), msgInput=document.getElementById('msgInput'), typingIndicator=document.getElementById('typingIndicator');
+const roomsBar=document.getElementById('roomsBar'), userName=document.getElementById('userName'), userRole=document.getElementById('userRole'), userAvatar=document.getElementById('userAvatar');
+const settingsOverlay=document.getElementById('settingsOverlay'), settingsBtn=document.getElementById('settingsBtn');
+
+function toggleMode(){
+    isLogin=!isLogin;
+    document.querySelector('.login-box h1').textContent=isLogin?'✦ Furix':'✦ Регистрация';
+    document.querySelector('#authBtn span').textContent=isLogin?'Войти':'Зарегистрироваться';
+    emailInput.classList.toggle('hidden',isLogin);
+    promoInput.classList.toggle('hidden',isLogin);
+    codeInput.classList.add('hidden');
+    document.querySelector('.switch span').textContent=isLogin?'Зарегистрироваться':'Уже есть аккаунт? Войти';
+    statusDiv.textContent=''; statusDiv.className='';
+}
+
+authForm.addEventListener('submit', async(e)=>{
+    e.preventDefault();
+    const username=usernameInput.value.trim(), password=passwordInput.value.trim(), email=emailInput.value.trim(), promo=promoInput.value.trim(), code=codeInput.value.trim();
+    if(!username||!password){ statusDiv.textContent='Заполните все поля'; statusDiv.className='error'; return; }
+    if(!isLogin&&!email){ statusDiv.textContent='Введите email для регистрации'; statusDiv.className='error'; return; }
+    authBtn.classList.add('loading'); statusDiv.textContent='';
+    const endpoint=isLogin?'/login':'/register';
+    try{
+        const res=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username,password,email,code,promo})});
+        const data=await res.json();
+        if(data.error){ statusDiv.textContent=data.error; statusDiv.className='error'; authBtn.classList.remove('loading'); return; }
+        if(data.need_code){ statusDiv.textContent='✅ Код на почту! Введите.'; statusDiv.className='success'; codeInput.classList.remove('hidden'); authBtn.classList.remove('loading'); return; }
+        if(data.status==='ok'){ statusDiv.textContent='✅ Успешно!'; statusDiv.className='success'; currentUser=username; initChat(data.nickname||username,data.avatar||'',data.role||'user'); authBtn.classList.remove('loading'); }
+    }catch(err){ statusDiv.textContent='Ошибка соединения'; statusDiv.className='error'; authBtn.classList.remove('loading'); }
+});
+
+function initChat(nickname,avatar,role){
+    loginPage.style.display='none';
+    chatApp.classList.add('active');
+    userName.textContent=nickname||currentUser;
+    userRole.textContent=role==='admin'?'👑 Админ':'';
+    if(avatar){ userAvatar.innerHTML=`<img src="/avatars/${avatar}">`; }
+    else{ userAvatar.textContent=(nickname||currentUser)[0].toUpperCase(); }
+    loadRooms();
+    initSocket();
+}
+
+function initSocket(){
+    socket=io();
+    socket.on('connect',()=>{ socket.emit('join',{username:currentUser,room:currentRoom}); });
+    socket.on('message',(data)=>{ addMessage(data.sender,data.text,data.avatar||'',data.role||''); });
+    socket.on('typing',(data)=>{ if(data.sender!==currentUser){ typingIndicator.textContent=data.sender+' печатает...'; clearTimeout(window.typingTimeout); window.typingTimeout=setTimeout(()=>{ typingIndicator.textContent=''; },2000); } });
+    loadHistory(currentRoom);
+}
+
+async function loadHistory(room){
+    const res=await fetch('/history/'+room);
+    const data=await res.json();
+    messagesArea.innerHTML='';
+    data.forEach(msg=>{ addMessage(msg.sender,msg.text,msg.avatar||'',msg.role||''); });
+    messagesArea.scrollTop=messagesArea.scrollHeight;
+}
+
+function addMessage(sender,text,avatar,role){
+    const isMe=sender===currentUser;
+    const div=document.createElement('div');
+    div.className='msg '+(isMe?'me':'other');
+    const senderDiv=document.createElement('div');
+    senderDiv.className='sender';
+    if(avatar){ senderDiv.innerHTML=`<span class="avatar-mini"><img src="/avatars/${avatar}"></span>`; }
+    senderDiv.innerHTML+=sender+(role==='admin'?' <span class="badge">👑</span>':'');
+    div.appendChild(senderDiv);
+    const textSpan=document.createElement('span');
+    textSpan.textContent=text;
+    div.appendChild(textSpan);
+    messagesArea.appendChild(div);
+    messagesArea.scrollTop=messagesArea.scrollHeight;
+}
+
+function sendMsg(){
+    const text=msgInput.value.trim();
+    if(!text||!socket) return;
+    socket.emit('message',{room:currentRoom,text});
+    msgInput.value='';
+    socket.emit('typing',{room:currentRoom,typing:false});
+}
+
+let typingTimeout=null;
+msgInput.addEventListener('input',()=>{
+    if(!socket) return;
+    socket.emit('typing',{room:currentRoom,typing:true});
+    clearTimeout(typingTimeout);
+    typingTimeout=setTimeout(()=>{ socket.emit('typing',{room:currentRoom,typing:false}); },1000);
+});
+
+async function loadRooms(){
+    const res=await fetch('/rooms');
+    const rooms=await res.json();
+    roomsBar.innerHTML='';
+    rooms.forEach(room=>{
+        const btn=document.createElement('button');
+        btn.className='room-btn'+(room===currentRoom?' active':'');
+        const icons={main:'🏠',admin:'👑',general:'💬'};
+        btn.innerHTML=`<span>${icons[room]||'💬'}</span> ${room}`;
+        btn.onclick=()=>switchRoom(room);
+        roomsBar.appendChild(btn);
+    });
+}
+
+function switchRoom(room){
+    if(room===currentRoom) return;
+    if(socket){ socket.emit('leave',{room:currentRoom}); socket.emit('join',{username:currentUser,room}); }
+    currentRoom=room;
+    document.querySelectorAll('.room-btn').forEach(b=>b.classList.remove('active'));
+    document.querySelector(`.room-btn[data-room="${room}"]`)?.classList.add('active');
+    loadHistory(room);
+}
+
+function toggleSettings(){
+    settingsOverlay.classList.toggle('open');
+    if(settingsOverlay.classList.contains('open')){ settingsBtn.classList.add('spinning'); setTimeout(()=>settingsBtn.classList.remove('spinning'),600); }
+}
+
+document.getElementById('fontSizeOptions').addEventListener('click',(e)=>{
+    const btn=e.target.closest('.opt-btn'); if(!btn) return;
+    document.querySelectorAll('#fontSizeOptions .opt-btn').forEach(b=>b.classList.remove('active'));
+    btn.classList.add('active');
+    document.documentElement.style.setProperty('--font-size',btn.dataset.size+'px');
+});
+document.getElementById('colorOptions').addEventListener('click',(e)=>{
+    const btn=e.target.closest('.opt-btn'); if(!btn) return;
+    document.querySelectorAll('#colorOptions .opt-btn').forEach(b=>b.classList.remove('active'));
+    btn.classList.add('active');
+    const colors={blue:'#00ffcc20',cyan:'#00e5ff20',white:'#ffffff20'};
+    document.documentElement.style.setProperty('--msg-me',colors[btn.dataset.color]||'#00ffcc20');
+});
+document.getElementById('themeOptions').addEventListener('click',(e)=>{
+    const btn=e.target.closest('.opt-btn'); if(!btn) return;
+    document.querySelectorAll('#themeOptions .opt-btn').forEach(b=>b.classList.remove('active'));
+    btn.classList.add('active');
+    document.body.classList.toggle('light-theme',btn.dataset.theme==='light');
+});
+
+function logout(){
+    if(socket) socket.disconnect();
+    chatApp.classList.remove('active');
+    loginPage.style.display='flex';
+    usernameInput.value=''; passwordInput.value=''; emailInput.value=''; promoInput.value=''; codeInput.value='';
+    codeInput.classList.add('hidden'); statusDiv.textContent=''; statusDiv.className=''; messagesArea.innerHTML='';
+}
+</script>
+</body>
+</html>
+'''
+
+# === МАРШРУТЫ ===
+@app.route('/')
+def index():
+    return render_template_string(HTML_TEMPLATE)
+
+@app.route('/register', methods=['POST'])
+def register():
+    data = request.get_json()
+    username = data.get('username')
+    password = data.get('password')
+    email = data.get('email')
+    promo = data.get('promo', '')
+    if not username or not password or not email:
+        return jsonify({'error': 'Все поля обязательны'}), 400
+    conn = get_db()
+    c = conn.cursor()
+    role = 'admin' if promo == 'ADMINIQOO' else 'user'
+    try:
+        hashed = hash_password(password)
+        uid = str(uuid.uuid4())[:8]
+        c.execute('''INSERT INTO users (id, username, password, email, nickname, avatar, role)
+                     VALUES (?, ?, ?, ?, ?, ?, ?)''',
+                  (uid, username, hashed, email, username, '', role))
+        conn.commit()
+        return jsonify({'status': 'ok'})
+    except sqlite3.IntegrityError:
+        return jsonify({'error': 'Логин уже занят'}), 400
+    finally:
+        conn.close()
+
+@app.route('/login', methods=['POST'])
+def login():
+    data = request.get_json()
+    username = data.get('username')
+    password = data.get('password')
+    code_input = data.get('code', '')
+    conn = get_db()
+    c = conn.cursor()
+    hashed = hash_password(password)
+    c.execute('SELECT email, nickname, avatar, role FROM users WHERE username=? AND password=?', (username, hashed))
+    user = c.fetchone()
+    if not user:
+        conn.close()
+        return jsonify({'error': 'Неверный логин или пароль'}), 401
+    email, nickname, avatar, role = user
+    if code_input:
+        c.execute('SELECT code, expires FROM pending_codes WHERE username=?', (username,))
+        row = c.fetchone()
+        conn.close()
+        if not row or row[0] != code_input or datetime.now() > datetime.fromisoformat(row[1]):
+            return jsonify({'error': 'Неверный или просроченный код'}), 401
+        conn = get_db()
+        c = conn.cursor()
+        c.execute('DELETE FROM pending_codes WHERE username=?', (username,))
+        conn.commit()
+        conn.close()
+        return jsonify({'status': 'ok', 'nickname': nickname, 'avatar': avatar, 'role': role})
+    code = generate_code()
+    expires = (datetime.now() + timedelta(minutes=5)).isoformat()
+    c.execute('REPLACE INTO pending_codes (username, code, expires) VALUES (?, ?, ?)',
+              (username, code, expires))
+    conn.commit()
+    conn.close()
+    if send_email(email, 'Код подтверждения Furix', f'Ваш код: {code}\nДействует 5 минут.'):
+        return jsonify({'need_code': True})
+    else:
+        return jsonify({'error': 'Не удалось отправить код'}), 500
+
+@app.route('/rooms')
+def get_rooms():
+    return jsonify(['main', 'general', 'admin'])
+
+@app.route('/history/<room>')
+def get_history(room):
+    conn = get_db()
+    c = conn.cursor()
+    c.execute('SELECT sender, text FROM messages WHERE room=? ORDER BY timestamp DESC LIMIT 50', (room,))
+    msgs = [{'sender': row[0], 'text': row[1]} for row in c.fetchall()]
+    conn.close()
+    return jsonify(msgs[::-1])
+
+# === SOCKETIO ===
+@socketio.on('join')
+def handle_join(data):
+    join_room(data.get('room', 'main'))
+
+@socketio.on('leave')
+def handle_leave(data):
+    leave_room(data.get('room'))
+
+@socketio.on('message')
+def handle_message(data):
+    room = data.get('room')
+    text = data.get('text')
+    sender = data.get('sender')
+    if not room or not text:
+        return
+    conn = get_db()
+    c = conn.cursor()
+    c.execute('INSERT INTO messages (room, sender, text) VALUES (?, ?, ?)',
+              (room, sender, text))
+    conn.commit()
+    conn.close()
+    emit('message', {'sender': sender, 'text': text}, room=room)
+
+@socketio.on('typing')
+def handle_typing(data):
+    room = data.get('room')
+    sender = data.get('sender')
+    if room and sender:
+        emit('typing', {'sender': sender}, room=room)
+
+if __name__ == '__main__':
+    os.makedirs('/root/messenger', exist_ok=True)
+    socketio.run(app, host='0.0.0.0', port=5000, debug=False)
+EOF
